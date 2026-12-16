@@ -11,7 +11,7 @@ import logging
 import os
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 from typing import NoReturn
@@ -36,6 +36,7 @@ from .services import (
     BudgetService,
     BudgetStatus,
     CategoryService,
+    ImportExportService,
     ReportService,
     TransactionChanges,
     TransactionFilter,
@@ -185,6 +186,7 @@ def build_parser() -> Parser:
     register_transaction_commands(commands)
     register_report_commands(commands)
     register_category_commands(commands)
+    register_io_commands(commands)
     return parser
 
 
@@ -530,6 +532,92 @@ def cmd_category_remove(args: argparse.Namespace, ctx: Context) -> None:
             f"{result.name} -> {result.replaced_with}"
         )
     print(f"[삭제 완료] category={result.name}")
+
+
+# ---------------------------------------------------------------------------
+# import / export
+# ---------------------------------------------------------------------------
+
+CSV_SCHEMA_HELP = (
+    "CSV 스키마 (UTF-8, 헤더 포함):\n"
+    "  date(필수, YYYY-MM-DD), type(필수, income/expense), category(필수, 등록된 카테고리),\n"
+    "  amount(필수, 양의 정수), memo(선택), tags(선택, 쉼표 구분 문자열)"
+)
+MAX_SKIP_DETAILS = 20
+
+
+def register_io_commands(commands: Commands) -> None:
+    p = commands.add(
+        "import",
+        cmd_import,
+        "CSV에서 거래 일괄 가져오기",
+        "예: import -from ./import.csv\n잘못된 행은 줄 번호와 사유를 보여주고 건너뜁니다.\n"
+        "유효한 행은 모두 검증한 뒤 한 번에 저장합니다.\n\n" + CSV_SCHEMA_HELP,
+    )
+    p.add_argument(*flag("from"), dest="source", required=True, metavar="CSV", help="가져올 CSV 파일")
+    p.add_argument(
+        *flag("create-categories"),
+        dest="create_categories",
+        action="store_true",
+        help="등록되지 않은 카테고리를 자동 등록 (기본: 해당 행 건너뜀)",
+    )
+    p.add_argument(
+        *flag("skip-duplicates"),
+        dest="skip_duplicates",
+        action="store_true",
+        help="기존 거래와 날짜/타입/카테고리/금액/메모/태그가 모두 같은 행은 건너뜀",
+    )
+
+    p = commands.add(
+        "export",
+        cmd_export,
+        "조건에 맞는 거래를 CSV로 내보내기",
+        "기간 조건(-month 또는 -from/-to) 중 하나 이상이 필수입니다. 예:\n"
+        "  export -out export.csv -month 2024-01\n"
+        "  export -out q1.csv -from 2024-01-01 -to 2024-03-31 -type expense\n\n" + CSV_SCHEMA_HELP,
+    )
+    p.add_argument(*flag("out"), required=True, metavar="CSV", help="저장할 CSV 파일 경로")
+    p.add_argument(*flag("month"), type=option_type(parse_month), metavar="YYYY-MM", help="대상 월")
+    add_filter_options(p)
+    p.add_argument(*flag("force"), action="store_true", help="출력 파일이 이미 있으면 덮어씀")
+
+
+@log_execution
+@timed
+def cmd_import(args: argparse.Namespace, ctx: Context) -> None:
+    result = ImportExportService(ctx.storage).import_csv(
+        Path(args.source), create_categories=args.create_categories, skip_duplicates=args.skip_duplicates
+    )
+    for name in result.created_categories:
+        print(f"[카테고리 등록] {name}")
+    for line_no, reason in result.skipped[:MAX_SKIP_DETAILS]:
+        print(f"[건너뜀] {line_no}행: {reason}")
+    if len(result.skipped) > MAX_SKIP_DETAILS:
+        print(f"[건너뜀] ... 외 {len(result.skipped) - MAX_SKIP_DETAILS}행")
+    if result.imported:
+        print(f"[추가된 id] {result.imported[0].id} ~ {result.imported[-1].id}")
+    print(f"[완료] imported={len(result.imported)}, skipped={len(result.skipped)}")
+
+
+@log_execution
+@timed
+def cmd_export(args: argparse.Namespace, ctx: Context) -> None:
+    if args.month and (args.date_from or args.date_to):
+        raise UsageError("-month 와 -from/-to 는 함께 쓸 수 없습니다.", "둘 중 하나만 지정하세요.")
+    if not (args.month or args.date_from or args.date_to):
+        raise UsageError(
+            "내보낼 기간 조건이 없습니다.",
+            "-month YYYY-MM 또는 -from YYYY-MM-DD -to YYYY-MM-DD 중 하나 이상을 지정하세요.",
+        )
+    flt = filter_from_args(args)
+    if args.month:
+        first = TransactionFilter.for_month(args.month)
+        flt = replace(flt, date_from=first.date_from, date_to=first.date_to)
+    out = Path(args.out)
+    count = ImportExportService(ctx.storage).export_csv(out, flt, overwrite=args.force)
+    print(f"[완료] {out} ({count} records)")
+    if count == 0:
+        print("[안내] 조건에 맞는 거래가 없어 헤더만 저장했습니다.")
 
 
 # ---------------------------------------------------------------------------
