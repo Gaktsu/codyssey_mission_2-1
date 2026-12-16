@@ -27,16 +27,20 @@ from .models import (
     normalize_memo,
     parse_amount,
     parse_date,
+    parse_day,
     parse_month,
+    parse_recurring_id,
     parse_tags,
     parse_tx_id,
 )
-from .prompts import ask, ask_category, ask_required
+from .prompts import ask, ask_category, ask_required, confirm
 from .services import (
+    BackupService,
     BudgetService,
     BudgetStatus,
     CategoryService,
     ImportExportService,
+    RecurringService,
     ReportService,
     TransactionChanges,
     TransactionFilter,
@@ -149,10 +153,12 @@ class Commands:
             parser.set_defaults(handler=handler)
         return parser
 
-    def group(self, name: str, help_text: str, description: str | None = None) -> Commands:
-        """budget set / category add 처럼 2단계 명령을 만든다."""
+    def group(
+        self, name: str, help_text: str, description: str | None = None, default: Handler | None = None
+    ) -> Commands:
+        """budget set / category add 처럼 2단계 명령을 만든다. default는 하위 명령 생략 시 실행할 핸들러."""
         parser = self.add(name, None, help_text, description)
-        parser.set_defaults(handler=_missing_subcommand(parser))
+        parser.set_defaults(handler=default or _missing_subcommand(parser))
         sub = parser.add_subparsers(dest=f"{name}_command", metavar="<subcommand>", parser_class=Parser)
         return Commands(sub, self.parent)
 
@@ -187,6 +193,7 @@ def build_parser() -> Parser:
     register_report_commands(commands)
     register_category_commands(commands)
     register_io_commands(commands)
+    register_bonus_commands(commands)
     return parser
 
 
@@ -618,6 +625,139 @@ def cmd_export(args: argparse.Namespace, ctx: Context) -> None:
     print(f"[완료] {out} ({count} records)")
     if count == 0:
         print("[안내] 조건에 맞는 거래가 없어 헤더만 저장했습니다.")
+
+
+# ---------------------------------------------------------------------------
+# backup / recurring (보너스)
+# ---------------------------------------------------------------------------
+
+
+def register_bonus_commands(commands: Commands) -> None:
+    backup = commands.group(
+        "backup",
+        "데이터 백업/복구 (하위 명령 생략 시 백업 생성)",
+        "data 파일을 <data-dir>/backups/<YYYYMMDD-HHMMSS>/ 폴더에 복사합니다.\n"
+        "restore는 백업 파일을 먼저 검증하고, 현재 상태를 자동 백업한 뒤 복구합니다.",
+        default=cmd_backup_create,
+    )
+    backup.add("create", cmd_backup_create, "백업 생성")
+    backup.add("list", cmd_backup_list, "백업 목록 (최신순)")
+    p = backup.add("restore", cmd_backup_restore, "백업으로 복구", "예: backup restore -name 20240115-093000")
+    p.add_argument(*flag("name"), required=True, metavar="BACKUP", help="복구할 백업 이름 (backup list 참고)")
+    p.add_argument(*flag("yes"), action="store_true", help="확인 질문 없이 복구")
+
+    recurring = commands.group(
+        "recurring",
+        "반복 내역 관리 (월급/월세 등)",
+        "매월 같은 날 반복되는 거래를 규칙으로 등록하고, apply로 특정 월의 거래를 생성합니다.\n"
+        "같은 월에 apply를 여러 번 실행해도 중복 생성되지 않습니다.\n"
+        "day가 그 달의 말일보다 크면(예: 31일 규칙의 2월) 말일로 생성합니다.",
+    )
+    recurring.add("add", cmd_recurring_add, "반복 내역 규칙 추가 (대화형 입력)")
+    recurring.add("list", cmd_recurring_list, "반복 내역 규칙 목록")
+    p = recurring.add("remove", cmd_recurring_remove, "반복 내역 규칙 삭제 (이미 생성된 거래는 유지)")
+    p.add_argument(*flag("id"), dest="id", required=True, type=option_type(parse_recurring_id), help="규칙 id (예: RC-0001)")
+    p = recurring.add("apply", cmd_recurring_apply, "해당 월의 반복 거래 생성", "예: recurring apply -month 2024-02")
+    p.add_argument(*flag("month"), type=option_type(parse_month), metavar="YYYY-MM", help="대상 월 (기본: 이번 달)")
+
+
+def _size(num_bytes: int) -> str:
+    return f"{num_bytes / 1024:.1f}KB" if num_bytes >= 1024 else f"{num_bytes}B"
+
+
+@log_execution
+@timed
+def cmd_backup_create(args: argparse.Namespace, ctx: Context) -> None:
+    info = BackupService(ctx.storage).create()
+    print(f"[백업 완료] {info.path} (파일 {info.files}개, {_size(info.size)})")
+
+
+@log_execution
+@timed
+def cmd_backup_list(args: argparse.Namespace, ctx: Context) -> None:
+    backups = BackupService(ctx.storage).list()
+    if not backups:
+        print("백업이 없습니다.")
+        print("[힌트] 'backup'으로 백업을 생성하세요.")
+        return
+    rows = [(b.name, str(b.files), _size(b.size)) for b in backups]
+    for line in fmt.render_table(("이름", "파일", "크기"), rows, ("left", "right", "right")):
+        print(line)
+
+
+@log_execution
+@timed
+def cmd_backup_restore(args: argparse.Namespace, ctx: Context) -> None:
+    if not args.yes and not confirm(f"현재 데이터를 백업 '{args.name}'의 내용으로 되돌릴까요? (현재 상태는 자동 백업됩니다)"):
+        print("[취소] 복구하지 않았습니다.")
+        return
+    safety, restored = BackupService(ctx.storage).restore(args.name)
+    print(f"[자동 백업] 복구 전 상태: {safety.name}")
+    print(f"[복구 완료] {restored.name}")
+
+
+@log_execution
+@timed
+def cmd_recurring_add(args: argparse.Namespace, ctx: Context) -> None:
+    categories = ctx.categories
+    print("반복 내역을 추가합니다. (Ctrl+C로 취소)")
+    tx_type = ask_required("타입(income/expense): ", TransactionType.parse)
+    day = ask_required("매월 생성일(1~31): ", parse_day)
+    category = ask_category(categories.store.exists, categories.list, categories.add)
+    amount = ask_required("금액(양수): ", parse_amount)
+    memo = ask("메모(선택): ", normalize_memo, optional=True, default="") or ""
+    tags = ask("태그(쉼표로 구분, 없으면 엔터): ", parse_tags, optional=True, default=()) or ()
+    rule = RecurringService(ctx.storage).add(tx_type, day, amount, category, memo, tags)
+    print(f"[저장 완료] id={rule.id} (매월 {rule.day}일 {rule.type.value} {rule.category} {fmt.money(rule.amount)})")
+    print("[힌트] recurring apply -month YYYY-MM 으로 해당 월의 거래를 생성하세요.")
+
+
+@log_execution
+@timed
+def cmd_recurring_list(args: argparse.Namespace, ctx: Context) -> None:
+    rules = RecurringService(ctx.storage).list()
+    if not rules:
+        print("등록된 반복 내역이 없습니다.")
+        print("[힌트] 'recurring add'로 추가하세요.")
+        return
+    rows = [
+        (
+            r.id,
+            f"{r.day}일",
+            r.type.value,
+            r.category,
+            f"{r.amount:,}",
+            fmt.truncate(r.memo, fmt.MEMO_MAX_WIDTH),
+            ", ".join(r.applied_months[-3:]) + (" …" if len(r.applied_months) > 3 else ""),
+        )
+        for r in rules
+    ]
+    headers = ("ID", "매월", "타입", "카테고리", "금액", "메모", "적용된 월(최근)")
+    for line in fmt.render_table(headers, rows, ("left", "right", "left", "left", "right", "left", "left")):
+        print(line)
+
+
+@log_execution
+@timed
+def cmd_recurring_remove(args: argparse.Namespace, ctx: Context) -> None:
+    RecurringService(ctx.storage).remove(args.id)
+    print(f"[삭제 완료] id={args.id} (이미 생성된 거래는 유지됩니다)")
+
+
+@log_execution
+@timed
+def cmd_recurring_apply(args: argparse.Namespace, ctx: Context) -> None:
+    month = args.month or _current_month()
+    result = RecurringService(ctx.storage).apply(month)
+    for tx in result.created:
+        print(f"[생성] {tx.id} {fmt.describe(tx)}")
+    for rule in result.skipped:
+        print(f"[건너뜀] {rule.id}: {month}에 이미 생성됨")
+    if not result.created and not result.skipped:
+        print("등록된 반복 내역이 없습니다.")
+        print("[힌트] 'recurring add'로 추가하세요.")
+        return
+    print(f"[완료] {month} created={len(result.created)}, skipped={len(result.skipped)}")
 
 
 # ---------------------------------------------------------------------------
