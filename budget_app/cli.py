@@ -12,6 +12,7 @@ import os
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import NoReturn
 
@@ -32,7 +33,10 @@ from .models import (
 )
 from .prompts import ask, ask_category, ask_required
 from .services import (
+    BudgetService,
+    BudgetStatus,
     CategoryService,
+    ReportService,
     TransactionChanges,
     TransactionFilter,
     TransactionService,
@@ -179,6 +183,8 @@ def build_parser() -> Parser:
     commands = Commands(sub, common_options(suppress=True))
 
     register_transaction_commands(commands)
+    register_report_commands(commands)
+    register_category_commands(commands)
     return parser
 
 
@@ -352,6 +358,178 @@ def _show(value: object) -> str:
 def cmd_delete(args: argparse.Namespace, ctx: Context) -> None:
     tx = ctx.transactions.delete(args.id)
     print(f"[삭제 완료] id={tx.id} ({fmt.describe(tx)})")
+
+
+# ---------------------------------------------------------------------------
+# summary / budget
+# ---------------------------------------------------------------------------
+
+
+def _current_month() -> str:
+    return date.today().strftime("%Y-%m")
+
+
+def register_report_commands(commands: Commands) -> None:
+    p = commands.add(
+        "summary",
+        cmd_summary,
+        "월별 요약 (총수입/총지출/잔액/지출 TOP N/예산)",
+        "예: summary -month 2024-01 -top 3\n예산이 설정된 달은 사용률과 초과 경고를 함께 출력합니다.",
+    )
+    p.add_argument(
+        *flag("month"), type=option_type(parse_month), metavar="YYYY-MM", help="대상 월 (기본: 이번 달)"
+    )
+    p.add_argument(*flag("top"), type=_positive_int, default=5, metavar="N", help="지출 TOP N 카테고리 수 (기본 5)")
+
+    budget = commands.group("budget", "월 예산 설정/조회", "예: budget set -month 2024-01 -amount 500000")
+    p = budget.add("set", cmd_budget_set, "월 예산 설정 (이미 있으면 덮어씀)")
+    p.add_argument(*flag("month"), required=True, type=option_type(parse_month), metavar="YYYY-MM", help="대상 월")
+    p.add_argument(*flag("amount"), required=True, type=option_type(parse_amount), metavar="N", help="예산 금액 (양의 정수)")
+    p = budget.add("get", cmd_budget_get, "월 예산과 현재 사용률 조회")
+    p.add_argument(*flag("month"), type=option_type(parse_month), metavar="YYYY-MM", help="대상 월 (기본: 이번 달)")
+    budget.add("list", cmd_budget_list, "설정된 예산 전체 조회")
+    p = budget.add("remove", cmd_budget_remove, "월 예산 삭제")
+    p.add_argument(*flag("month"), required=True, type=option_type(parse_month), metavar="YYYY-MM", help="대상 월")
+
+
+@log_execution
+@timed
+def cmd_summary(args: argparse.Namespace, ctx: Context) -> None:
+    month = args.month or _current_month()
+    summary = ReportService(ctx.storage).monthly_summary(month, args.top)
+    print(f"== {month} 월별 요약 ==")
+    if not summary.has_data:
+        print("데이터 없음 (해당 월의 거래가 없습니다)")
+    else:
+        print(f"총 수입: {fmt.money(summary.income)}")
+        print(f"총 지출: {fmt.money(summary.expense)}")
+        print(f"잔액: {fmt.money(summary.balance)}")
+        print(f"거래 건수: {summary.count}건")
+    _print_budget_status(summary.budget, month)
+    if summary.has_data:
+        print()
+        print(f"지출 TOP {args.top}")
+        if not summary.top_expenses:
+            print("  (지출 내역 없음)")
+        for rank, (category, amount) in enumerate(summary.top_expenses, start=1):
+            share = amount / summary.expense * 100 if summary.expense else 0
+            print(f"{rank}) {category} {fmt.money(amount)} ({share:.1f}%)")
+
+
+def _print_budget_status(status: BudgetStatus | None, month: str) -> None:
+    if status is None:
+        print(f"예산: 미설정 (설정: budget set -month {month} -amount <금액>)")
+        return
+    print(f"예산: {fmt.money(status.budget)} (사용률 {status.usage_pct:.1f}%) {fmt.usage_bar(status.usage_pct)}")
+    if status.is_over:
+        print(f"[경고] 예산을 {fmt.money(-status.remaining)} 초과했습니다!")
+    elif status.is_warning:
+        print(f"[주의] 예산의 {status.usage_pct:.1f}%를 사용했습니다. 남은 예산: {fmt.money(status.remaining)}")
+    else:
+        print(f"남은 예산: {fmt.money(status.remaining)}")
+
+
+@log_execution
+@timed
+def cmd_budget_set(args: argparse.Namespace, ctx: Context) -> None:
+    budget, replaced = BudgetService(ctx.storage).set(args.month, args.amount)
+    note = " (기존 예산을 변경함)" if replaced else ""
+    print(f"[저장 완료] {budget.month} 예산 {fmt.money(budget.amount)}{note}")
+
+
+@log_execution
+@timed
+def cmd_budget_get(args: argparse.Namespace, ctx: Context) -> None:
+    month = args.month or _current_month()
+    budget = BudgetService(ctx.storage).get(month)
+    spent = ReportService(ctx.storage).monthly_summary(month, 0).expense
+    print(f"== {month} 예산 ==")
+    _print_budget_status(BudgetStatus(budget.amount, spent), month)
+    print(f"지출: {fmt.money(spent)}")
+
+
+@log_execution
+@timed
+def cmd_budget_list(args: argparse.Namespace, ctx: Context) -> None:
+    budgets = BudgetService(ctx.storage).list()
+    if not budgets:
+        print("설정된 예산이 없습니다.")
+        print("[힌트] budget set -month YYYY-MM -amount <금액> 으로 설정하세요.")
+        return
+    rows = [(b.month, f"{b.amount:,}") for b in budgets]
+    for line in fmt.render_table(("월", "예산(원)"), rows, ("left", "right")):
+        print(line)
+
+
+@log_execution
+@timed
+def cmd_budget_remove(args: argparse.Namespace, ctx: Context) -> None:
+    BudgetService(ctx.storage).remove(args.month)
+    print(f"[삭제 완료] {args.month} 예산")
+
+
+# ---------------------------------------------------------------------------
+# category
+# ---------------------------------------------------------------------------
+
+
+def register_category_commands(commands: Commands) -> None:
+    category = commands.group(
+        "category",
+        "카테고리 관리 (add/list/remove)",
+        "카테고리 파일이 비어 있으면 기본 카테고리(food, transport, rent, salary, shopping,\n"
+        "utilities, health, etc)를 자동 생성합니다.",
+    )
+    p = category.add("add", cmd_category_add, "카테고리 추가 (-name 생략 시 대화형 입력)")
+    p.add_argument(*flag("name"), metavar="NAME", help="카테고리명")
+    category.add("list", cmd_category_list, "카테고리 목록 (사용 건수 포함)")
+    p = category.add(
+        "remove",
+        cmd_category_remove,
+        "카테고리 삭제",
+        "사용 중인 카테고리는 삭제가 막힙니다. -replace로 대체 카테고리를 지정하면\n"
+        "해당 거래/반복 내역을 대체 카테고리로 옮긴 뒤 삭제합니다.\n"
+        "예: category remove -name cafe -replace food",
+    )
+    p.add_argument(*flag("name"), metavar="NAME", help="삭제할 카테고리명 (생략 시 대화형 입력)")
+    p.add_argument(*flag("replace"), metavar="NAME", help="사용 중인 내역을 옮길 대체 카테고리")
+
+
+@log_execution
+@timed
+def cmd_category_add(args: argparse.Namespace, ctx: Context) -> None:
+    raw = args.name if args.name is not None else ask_required("카테고리명: ", normalize_category)
+    name = ctx.categories.add(raw)
+    print(f"[저장 완료] category={name}")
+
+
+@log_execution
+@timed
+def cmd_category_list(args: argparse.Namespace, ctx: Context) -> None:
+    names = ctx.categories.list()
+    if not names:
+        print("등록된 카테고리가 없습니다.")
+        print("[힌트] 'category add'로 카테고리를 추가하세요.")
+        return
+    usage: dict[str, int] = {}
+    for tx in ctx.storage.transactions.stream():  # 한 번만 스트리밍하며 사용 건수 집계
+        usage[tx.category] = usage.get(tx.category, 0) + 1
+    width = max(fmt.display_width(n) for n in names)
+    for name in names:
+        print(f"- {fmt.pad(name, width)}  (거래 {usage.get(name, 0)}건)")
+
+
+@log_execution
+@timed
+def cmd_category_remove(args: argparse.Namespace, ctx: Context) -> None:
+    raw = args.name if args.name is not None else ask_required("삭제할 카테고리명: ", normalize_category)
+    result = ctx.categories.remove(raw, args.replace)
+    if result.replaced_with:
+        print(
+            f"[이동 완료] 거래 {result.moved_transactions}건, 반복 내역 {result.moved_rules}건: "
+            f"{result.name} -> {result.replaced_with}"
+        )
+    print(f"[삭제 완료] category={result.name}")
 
 
 # ---------------------------------------------------------------------------
