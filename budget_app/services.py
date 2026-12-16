@@ -140,10 +140,25 @@ class TransactionService:
         → 파일이 아무리 커도 메모리 사용량은 O(limit).
         limit이 없으면 '조건에 맞는 건'만 모아 정렬한다(파일 전체가 아님).
         """
-        stream = self.filtered(flt or TransactionFilter())
+        return self.latest_with_total(flt, limit)[0]
+
+    def latest_with_total(
+        self, flt: TransactionFilter | None = None, limit: int | None = None
+    ) -> tuple[list[Transaction], int]:
+        """latest()와 같고, 조건에 맞는 전체 건수도 함께 돌려준다 (스트림을 한 번만 읽음)."""
+        total = 0
+
+        def counted() -> Iterator[Transaction]:
+            nonlocal total
+            for tx in self.filtered(flt or TransactionFilter()):
+                total += 1
+                yield tx
+
         if limit is not None:
-            return heapq.nlargest(limit, stream, key=lambda tx: tx.sort_key)
-        return sorted(stream, key=lambda tx: tx.sort_key, reverse=True)
+            rows = heapq.nlargest(limit, counted(), key=lambda tx: tx.sort_key)
+        else:
+            rows = sorted(counted(), key=lambda tx: tx.sort_key, reverse=True)
+        return rows, total
 
     def update(self, tx_id: str, changes: TransactionChanges) -> tuple[Transaction, Transaction]:
         if changes.is_empty():
