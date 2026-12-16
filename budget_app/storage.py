@@ -116,8 +116,18 @@ class JsonlFile:
         """(줄 번호, 레코드)를 한 줄씩 yield 한다. 빈 줄은 건너뛴다."""
         if not self.path.exists():
             return
-        with self.path.open("r", encoding=ENCODING, newline="") as fh:
-            for line_no, line in enumerate(fh, start=1):
+        line_no = 0
+        # utf-8-sig: 메모장 등이 붙인 BOM은 무시하고 읽는다 (쓰기는 BOM 없는 UTF-8)
+        with self.path.open("r", encoding="utf-8-sig", newline="") as fh:
+            lines = iter(fh)
+            while True:
+                try:
+                    line = next(lines)
+                except StopIteration:
+                    return
+                except UnicodeDecodeError:
+                    raise self.corrupted(line_no + 1, "UTF-8이 아닌 바이트가 포함됨") from None
+                line_no += 1
                 text = line.strip()
                 if not text:
                     continue
@@ -170,7 +180,13 @@ class JsonlFile:
             if should_commit is not None and not should_commit():
                 tmp_path.unlink(missing_ok=True)
                 return False
-            _replace_with_retry(tmp_path, self.path)
+            try:
+                _replace_with_retry(tmp_path, self.path)
+            except PermissionError:
+                raise StorageError(
+                    f"파일을 쓸 수 없습니다: {self.path}",
+                    "읽기 전용 속성이 아닌지, 다른 프로그램(엑셀/편집기)에서 열려 있지 않은지 확인하세요.",
+                ) from None
             return True
         except BaseException:
             tmp_path.unlink(missing_ok=True)
@@ -278,15 +294,26 @@ class SequenceStore:
         self.file = JsonlFile(path)
 
     def current(self, name: str) -> int:
-        for _, record in self.file.iter_records():
+        for line_no, record in self.file.iter_records():
             if record.get("name") == name:
-                return int(record.get("last", 0))
+                return self._last(line_no, record)
         return 0
+
+    def _last(self, line_no: int, record: Record) -> int:
+        value = record.get("last", 0)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise self.file.corrupted(line_no, f"'last' 값이 0 이상의 정수가 아님: {value!r}")
+        return value
 
     def reserve(self, name: str, count: int, floor: int = 0) -> int:
         """count개의 번호를 예약하고 첫 번호를 돌려준다. floor는 이미 사용 중인 최대 번호."""
-        records = [record for _, record in self.file.iter_records()]  # 시퀀스 수만큼(수 줄)만 존재
-        last = max(floor, next((int(r.get("last", 0)) for r in records if r.get("name") == name), 0))
+        records: list[Record] = []
+        stored = 0
+        for line_no, record in self.file.iter_records():  # 시퀀스 종류 수만큼(몇 줄)만 존재
+            records.append(record)
+            if record.get("name") == name:
+                stored = self._last(line_no, record)
+        last = max(floor, stored)
         start = last + 1
         updated = [r for r in records if r.get("name") != name]
         updated.append({"name": name, "last": last + count})
@@ -328,7 +355,7 @@ class TransactionRepository:
 
         def apply(item: Transaction) -> Transaction:
             nonlocal found
-            if item.id == tx.id:
+            if item.id == tx.id and not found:  # 손으로 편집해 id가 중복돼도 한 건만 바꾼다
                 found = True
                 return tx
             return item
@@ -342,7 +369,7 @@ class TransactionRepository:
 
         def drop(item: Transaction) -> Transaction | None:
             nonlocal removed
-            if item.id == tx_id:
+            if item.id == tx_id and removed is None:  # 중복 id가 있어도 한 건만 삭제
                 removed = item
                 return None
             return item

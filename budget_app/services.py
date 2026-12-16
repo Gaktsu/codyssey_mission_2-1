@@ -387,6 +387,12 @@ class ImportExportService:
             with path.open("r", encoding="utf-8-sig", newline="") as fh:  # utf-8-sig: 엑셀 BOM 허용
                 reader = csv.DictReader(fh)
                 header = [h.strip().lower() for h in (reader.fieldnames or [])]
+                duplicated = sorted({h for h in header if h and header.count(h) > 1})
+                if duplicated:
+                    raise ValidationError(
+                        f"CSV 헤더에 같은 컬럼이 여러 번 있습니다: {', '.join(duplicated)}",
+                        f"각 컬럼은 한 번만 적으세요: {','.join(CSV_COLUMNS)}",
+                    )
                 missing = [c for c in CSV_REQUIRED if c not in header]
                 if missing:
                     raise ValidationError(

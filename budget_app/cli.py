@@ -142,6 +142,7 @@ class Commands:
     def add(self, name: str, handler: Handler | None, help_text: str, description: str | None = None) -> argparse.ArgumentParser:
         parser = self.subparsers.add_parser(
             name,
+            allow_abbrev=False,
             help=help_text,
             description=description or help_text,
             add_help=False,
@@ -178,6 +179,7 @@ def option_type(parse: Callable[[str], object]) -> Callable[[str], object]:
 def build_parser() -> Parser:
     parser = Parser(
         prog=PROG,
+        allow_abbrev=False,
         description="콘솔 가계부 - 수입/지출 기록, 검색, 월별 요약, 예산, CSV 입출력",
         epilog="명령별 사용법: python -m budget_app <command> -help",
         add_help=False,
@@ -270,20 +272,26 @@ def filter_from_args(args: argparse.Namespace) -> TransactionFilter:
     )
 
 
-def _non_negative_int(raw: str) -> int:
+def _parse_int(raw: str, hint: str) -> int:
     try:
-        value = int(raw)
+        return int(raw)
     except ValueError:
-        raise ValidationError(f"정수를 입력하세요: '{raw}'", "예: -limit 10") from None
+        raise ValidationError(f"정수를 입력하세요: '{raw}'", hint) from None
+
+
+def _non_negative_int(raw: str) -> int:
+    """-limit: 0 이상 (0이면 전체)."""
+    value = _parse_int(raw, "예: -limit 10")
     if value < 0:
         raise ValidationError(f"0 이상의 정수를 입력하세요: {value}", "예: -limit 10 (0이면 전체)")
     return value
 
 
 def _positive_int(raw: str) -> int:
-    value = _non_negative_int(raw)
-    if value == 0:
-        raise ValidationError("1 이상의 정수를 입력하세요.", "예: -top 3")
+    """-top: 1 이상."""
+    value = _parse_int(raw, "예: -top 3")
+    if value < 1:
+        raise ValidationError(f"1 이상의 정수를 입력하세요: {value}", "예: -top 3")
     return value
 
 
@@ -800,7 +808,14 @@ def resolve_data_dir(raw: str | None) -> Path:
 @handle_errors
 def run(argv: Sequence[str] | None = None) -> int | None:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args, extras = parser.parse_known_args(argv)
+    if extras:  # 알 수 없는 인자는 실행한 명령의 도움말로 안내
+        command = " ".join(
+            str(getattr(args, key)) for key in ("command", f"{getattr(args, 'command', '')}_command") if getattr(args, key, None)
+        )
+        raise UsageError(
+            f"알 수 없는 인자: {' '.join(extras)}", f"사용법: {PROG} {command} -help".replace("  ", " ")
+        )
     if not getattr(args, "command", None):
         parser.print_help()
         return 0

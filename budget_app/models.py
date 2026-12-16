@@ -72,7 +72,9 @@ def parse_month(raw: str) -> str:
     if not _MONTH_RE.match(value):
         raise ValidationError(f"월 형식이 올바르지 않습니다 (YYYY-MM): '{raw}'", "예: 2024-01")
     year, month = int(value[:4]), int(value[5:])
-    if not 1 <= month <= 12 or year < 1:
+    if year < 1:
+        raise ValidationError(f"존재하지 않는 연도입니다: '{raw}'", "연도는 0001 이상이어야 합니다. 예: 2024-01")
+    if not 1 <= month <= 12:
         raise ValidationError(f"존재하지 않는 월입니다: '{raw}'", "월은 01~12 범위여야 합니다. 예: 2024-01")
     return value
 
