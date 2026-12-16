@@ -150,11 +150,13 @@ class JsonlFile:
             os.fsync(fh.fileno())
         return len(lines)
 
-    def rewrite(self, records: Iterable[Record]) -> None:
-        """records로 파일 내용을 원자적으로 교체한다.
+    def rewrite(self, records: Iterable[Record], should_commit: Callable[[], bool] | None = None) -> bool:
+        """records로 파일 내용을 원자적으로 교체한다. 교체했으면 True.
 
         records는 이 파일 자체를 읽는 제너레이터여도 된다:
         임시 파일에 모두 쓴 다음(원본 읽기가 끝나 닫힌 뒤) 교체하기 때문이다.
+        should_commit이 주어지면 다 쓴 뒤 호출해 False일 때 임시 파일을 버린다
+        (변경이 없으면 원본을 건드리지 않기 위함).
         """
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=f".{self.path.stem}.", suffix=".tmp", dir=self.path.parent)
@@ -165,7 +167,11 @@ class JsonlFile:
                     fh.write(_dumps(record) + "\n")
                 fh.flush()
                 os.fsync(fh.fileno())
+            if should_commit is not None and not should_commit():
+                tmp_path.unlink(missing_ok=True)
+                return False
             _replace_with_retry(tmp_path, self.path)
+            return True
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
@@ -252,10 +258,8 @@ class JsonlTable(Generic[T]):
                     changed += 1
                 yield self._encode(result)
 
-        # 먼저 변경 대상이 있는지 스트리밍으로 확인 → 없으면 재작성 생략
-        if not any(fn(item) != item for item in self.stream()):
-            return 0
-        self.file.rewrite(generate())
+        # 한 번의 스트리밍으로 임시 파일을 쓰고, 바뀐 것이 없으면 교체하지 않는다
+        self.file.rewrite(generate(), should_commit=lambda: changed > 0)
         return changed
 
     def replace_all(self, items: Iterable[T]) -> None:
@@ -332,8 +336,19 @@ class TransactionRepository:
         self.table.rewrite_map(apply)
         return found
 
-    def delete(self, tx_id: str) -> bool:
-        return self.table.rewrite_map(lambda item: None if item.id == tx_id else item) > 0
+    def delete(self, tx_id: str) -> Transaction | None:
+        """거래를 삭제하고 삭제된 거래를 돌려준다. 없으면 None (파일은 그대로)."""
+        removed: Transaction | None = None
+
+        def drop(item: Transaction) -> Transaction | None:
+            nonlocal removed
+            if item.id == tx_id:
+                removed = item
+                return None
+            return item
+
+        self.table.rewrite_map(drop)
+        return removed
 
     def count_by_category(self, category: str) -> int:
         return sum(1 for tx in self.stream() if tx.category == category)

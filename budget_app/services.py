@@ -184,9 +184,9 @@ class TransactionService:
         return before, after
 
     def delete(self, tx_id: str) -> Transaction:
-        tx = self.get(tx_id)
-        if not self.repo.delete(tx_id):
-            raise NotFoundError(f"없는 데이터입니다: id={tx_id}", "'list'로 존재하는 id를 확인하세요.")
+        tx = self.repo.delete(tx_id)  # 한 번의 스트리밍으로 찾기와 삭제를 함께 처리
+        if tx is None:
+            raise NotFoundError(f"없는 데이터입니다: id={tx_id}", "'list' 또는 'search'로 존재하는 id를 확인하세요.")
         return tx
 
 
